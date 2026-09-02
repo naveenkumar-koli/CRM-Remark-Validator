@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application configuration loaded from environment variables or .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    app_name: str = "CRM Remark Quality Validator"
+    app_version: str = "1.0.0-poc"
+    environment: str = "development"
+    debug: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8000
+    log_level: str = "INFO"
+    log_remark_text: bool = False
+
+    model_id: str = "MoritzLaurer/deberta-v3-xsmall-zeroshot-v1.1-all-33"
+    model_path: Path = Path("models/deberta-v3-xsmall-zeroshot-v1.1-all-33")
+    model_auto_download: bool = False
+    model_device: str = "cpu"
+    model_max_length: int = 256
+    model_cpu_threads: int = 0
+
+    # Sentence-Transformer semantic scorer (primary classifier)
+    semantic_model_id: str = "sentence-transformers/all-MiniLM-L6-v2"
+    semantic_model_path: Path = Path("models/all-MiniLM-L6-v2")
+
+    # Local GGUF LLM for suggestions (llama-cpp-python, fully offline)
+    local_llm_enabled: bool = True
+    local_llm_path: Path = Path(r"C:\Users\Admin\PycharmProjects\AI_Resume_Matcher\models\qwen2.5-3b-instruct-q4_k_m.gguf")
+    local_llm_threads: int = 4
+
+    enable_gpt_suggestions: bool = True
+    openai_api_key: str | None = None
+    openai_model: str = "gpt-4o"
+    openai_timeout_seconds: float = 20.0
+    openai_max_retries: int = 2
+
+    max_remark_chars: int = 2000
+    cors_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

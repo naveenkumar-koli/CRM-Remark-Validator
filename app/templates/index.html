@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="description" content="CRM remark quality validation POC using rules, zero-shot DeBERTa, and GPT-4o suggestions.">
+    <title>{{ app_name }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='/css/style.css') }}">
+</head>
+<body data-max-chars="{{ max_remark_chars }}">
+    <div class="app-shell">
+        <header class="topbar">
+            <div class="brand-wrap">
+                <div class="brand-mark" aria-hidden="true">CR</div>
+                <div>
+                    <div class="brand-name">CRM Remark Validator</div>
+                </div>
+            </div>
+            <div class="topbar-actions">
+                <div class="service-status" aria-label="Service status">
+                    <span class="status-chip checking" id="modelStatusChip"><span class="status-dot"></span>Model: checking</span>
+                    <span class="status-chip checking" id="gptStatusChip"><span class="status-dot"></span>GPT: checking</span>
+                </div>
+                <button class="icon-button" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
+                    <span id="themeIcon" aria-hidden="true">◐</span>
+                </button>
+            </div>
+        </header>
+
+        <main class="main-content">
+            <section class="page-heading">
+                <div>
+                    <h1>Improve CRM remarks before they reach analytics.</h1>
+                    <p>High-confidence rules remove obvious invalid input. A zero-shot DeBERTa classifier evaluates semantic quality, then GPT-4o proposes two safer, professional alternatives.</p>
+                </div>
+                <div class="version-pill" style="align-self:flex-start">v{{ app_version }}</div>
+            </section>
+
+            <div class="workspace-grid">
+                <section class="panel input-panel" aria-labelledby="inputTitle">
+                    <div class="panel-header">
+                        <div>
+                            <h2 id="inputTitle">Validate a sales remark</h2>
+                            <p>Paste exactly what a salesperson would enter in the CRM.</p>
+                        </div>
+                    </div>
+
+                    <div class="field-group">
+                        <div class="field-label-row">
+                            <label for="remarkInput">CRM remark</label>
+                            <span class="char-count" id="charCount">0 / {{ max_remark_chars }}</span>
+                        </div>
+                        <div class="remark-assist-wrapper">
+                            <textarea id="remarkInput" maxlength="{{ max_remark_chars }}" rows="5" placeholder="Example: Customer reviewed the proposal and requested a revised commercial offer by Friday." spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+                            <div id="spellOverlay" aria-hidden="true"></div>
+                        </div>
+                        <!-- Assist: context hint badges -->
+                        <div id="assistHints" aria-live="polite" aria-label="Remark quality hints"></div>
+                        <!-- Assist: completion suggestions -->
+                        <div id="assistCompletions" aria-live="polite">
+                            <div class="assist-completion-header">Suggested completions</div>
+                            <div class="assist-completion-list" id="assistCompletionList"></div>
+                        </div>
+                        <div class="field-help"><span>Ctrl + Enter</span> to validate</div>
+                    </div>
+
+                    <div class="sample-block">
+                        <div class="section-label">Quick examples</div>
+                        <div class="sample-list">
+                            <button class="sample-button" type="button" data-remark="Customer confirmed the ERP requirement and requested a product demo next Tuesday.">Detailed remark</button>
+                            <button class="sample-button" type="button" data-remark="Customer interested.">Needs detail</button>
+                            <button class="sample-button" type="button" data-remark="Need to follow up">Placeholder</button>
+                            <button class="sample-button" type="button" data-remark="----">Invalid symbols</button>
+                        </div>
+                    </div>
+
+                    <div class="form-actions">
+                        <button class="button secondary" id="clearButton" type="button">Clear</button>
+                        <button class="button primary" id="validateButton" type="button">
+                            <span class="button-label">Validate remark</span>
+                            <span class="spinner" aria-hidden="true"></span>
+                        </button>
+                    </div>
+
+                    <div class="scope-note">
+                        <div class="scope-icon" aria-hidden="true">i</div>
+                        <div>
+                            <strong>Current POC scope</strong>
+                            <p>Stage is intentionally not considered yet. The classifier judges whether the remark itself is meaningful and usable as a sales CRM note.</p>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="panel result-panel" aria-labelledby="resultTitle">
+                    <div class="panel-header result-header">
+                        <div>
+                            <h2 id="resultTitle">Validation result</h2>
+                            <p id="resultSubtitle">Run a remark to see the quality decision and suggestions.</p>
+                        </div>
+                        <div class="result-header-actions">
+                            <div class="view-toggle" role="tablist" aria-label="Validation mode">
+                                <button class="view-toggle-btn active" id="singleViewTab" type="button" role="tab" aria-selected="true">Single</button>
+                                <button class="view-toggle-btn" id="bulkViewTab" type="button" role="tab" aria-selected="false">Bulk File (.xlsx, .csv)</button>
+                            </div>
+                            <button class="text-button hidden" id="copyResultButton" type="button">Copy result</button>
+                        </div>
+                    </div>
+
+                    <!-- Single Remark Validation View -->
+                    <div class="view-container" id="singleViewContainer">
+                        <div class="empty-state" id="emptyState">
+                            <div class="empty-visual" aria-hidden="true">
+                                <div class="empty-ring"></div>
+                                <div class="empty-check">✓</div>
+                            </div>
+                            <h3>Ready for a CRM remark</h3>
+                            <p>Your remark stays visible in the input area. The API returns a classification, reason, model score breakdown, processing metadata, and two suggestions.</p>
+                        </div>
+
+                        <div class="error-state hidden" id="errorState" role="alert">
+                            <div class="error-icon" aria-hidden="true">!</div>
+                            <div>
+                                <h3 id="errorTitle">Validation failed</h3>
+                                <p id="errorMessage"></p>
+                                <code class="command-box hidden" id="errorCommand"></code>
+                            </div>
+                        </div>
+
+                        <div class="result-content hidden" id="resultContent">
+                            <div class="result-summary">
+                                <div>
+                                    <div class="section-label">Classification</div>
+                                    <div class="classification-row">
+                                        <span class="classification-badge" id="classificationBadge">—</span>
+                                        <span class="confidence-value" id="confidenceValue">—</span>
+                                    </div>
+                                    <div class="confidence-caption">POC model score · not calibrated as a production probability</div>
+                                </div>
+                                <div class="summary-meta">
+                                    <div class="meta-item">
+                                        <span>Decision source</span>
+                                        <strong id="classifiedBy">—</strong>
+                                    </div>
+                                    <div class="meta-item">
+                                        <span>Processing</span>
+                                        <strong id="processingTime">—</strong>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="reason-card">
+                                <div class="reason-code" id="reasonCode">—</div>
+                                <p id="reasonText">—</p>
+                            </div>
+
+                            <div class="score-section" id="scoreSection">
+                                <div class="section-title-row">
+                                    <h3>Class score breakdown</h3>
+                                    <span class="muted">Zero-shot semantic layer</span>
+                                </div>
+                                <div class="score-list">
+                                    <div class="score-row">
+                                        <div class="score-label"><span>Valid</span><strong id="scoreValidText">0%</strong></div>
+                                        <div class="progress-track"><div class="progress-fill valid-fill" id="scoreValidBar"></div></div>
+                                    </div>
+                                    <div class="score-row">
+                                        <div class="score-label"><span>Needs improvement</span><strong id="scoreNeedsText">0%</strong></div>
+                                        <div class="progress-track"><div class="progress-fill needs-fill" id="scoreNeedsBar"></div></div>
+                                    </div>
+                                    <div class="score-row">
+                                        <div class="score-label"><span>Invalid</span><strong id="scoreInvalidText">0%</strong></div>
+                                        <div class="progress-track"><div class="progress-fill invalid-fill" id="scoreInvalidBar"></div></div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="rule-section" id="ruleSection">
+                                <div class="section-title-row">
+                                    <h3>Rule engine</h3>
+                                    <span class="rule-status" id="ruleStatus">Passed</span>
+                                </div>
+                                <p class="rule-detail" id="ruleDetail">No blocking deterministic rule matched.</p>
+                            </div>
+
+                            <div class="suggestion-section">
+                                <div class="section-title-row">
+                                    <div>
+                                        <h3>Suggested CRM sentences</h3>
+                                        <span class="muted" id="suggestionSource">—</span>
+                                    </div>
+                                </div>
+                                <div class="suggestions-grid" id="suggestionsGrid"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Bulk File Validation View -->
+                    <div class="view-container hidden" id="bulkViewContainer">
+                        <!-- Dropzone & File Configuration State -->
+                        <div class="bulk-setup-state" id="bulkSetupState">
+                            <div class="dropzone" id="fileDropzone">
+                                <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" class="file-input-hidden">
+                                <div class="dropzone-icon">📁</div>
+                                <h3>Upload Excel or CSV file</h3>
+                                <p>Drag & drop your file here, or <span class="browse-link">browse</span></p>
+                                <span class="dropzone-hint">Supports .xlsx, .xls, and .csv (1,000+ remarks)</span>
+                            </div>
+
+                            <div class="file-config-card hidden" id="fileConfigCard">
+                                <div class="file-info-header">
+                                    <div class="file-badge-icon">📊</div>
+                                    <div class="file-details">
+                                        <div class="file-name-text" id="selectedFileName">filename.xlsx</div>
+                                        <div class="file-meta-text" id="selectedFileMeta">0 rows detected</div>
+                                    </div>
+                                    <button class="icon-button mini-btn" id="removeFileBtn" type="button" title="Remove file">✕</button>
+                                </div>
+
+                                <div class="file-controls-grid">
+                                    <div class="control-group">
+                                        <label for="columnSelect">Remark column</label>
+                                        <select id="columnSelect" class="select-input"></select>
+                                    </div>
+                                    <div class="control-group">
+                                        <label for="formatSelect">Export format</label>
+                                        <select id="formatSelect" class="select-input">
+                                            <option value="xlsx">Excel (.xlsx)</option>
+                                            <option value="csv">CSV (.csv)</option>
+                                        </select>
+                                    </div>
+                                </div>
+
+                                <div class="bulk-actions-row">
+                                    <button class="button primary" id="processFileButton" type="button">
+                                        <span class="button-label">Validate file remarks</span>
+                                        <span class="spinner" aria-hidden="true"></span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Processing State -->
+                        <div class="bulk-loading-state hidden" id="bulkLoadingState">
+                            <div class="loading-spinner-large"></div>
+                            <h3>Processing file remarks...</h3>
+                            <p id="bulkProgressText">Evaluating remarks through Rule Engine and DeBERTa batch inference.</p>
+                        </div>
+
+                        <!-- Processed Results & Download State -->
+                        <div class="bulk-result-state hidden" id="bulkResultState">
+                            <div class="bulk-summary-card">
+                                <div class="bulk-summary-top">
+                                    <div>
+                                        <h3 id="bulkResultFileName">filename_validated.xlsx</h3>
+                                        <span class="muted" id="bulkResultTime">Processed in 0 ms</span>
+                                    </div>
+                                    <button class="button primary download-btn" id="downloadFileButton" type="button">
+                                        <span class="download-icon">📥</span>
+                                        <span>Download file</span>
+                                    </button>
+                                </div>
+
+                                <div class="stats-cards-grid">
+                                    <div class="stat-card">
+                                        <span class="stat-label">Total</span>
+                                        <strong class="stat-value" id="statTotal">0</strong>
+                                    </div>
+                                    <div class="stat-card stat-valid">
+                                        <span class="stat-label">Valid</span>
+                                        <strong class="stat-value" id="statValid">0</strong>
+                                    </div>
+                                    <div class="stat-card stat-needs">
+                                        <span class="stat-label">Needs Improvement</span>
+                                        <strong class="stat-value" id="statNeeds">0</strong>
+                                    </div>
+                                    <div class="stat-card stat-invalid">
+                                        <span class="stat-label">Invalid</span>
+                                        <strong class="stat-value" id="statInvalid">0</strong>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="preview-section">
+                                <div class="section-title-row">
+                                    <div>
+                                        <h3>Processed preview</h3>
+                                        <span class="muted">First 10 records with appended validation columns</span>
+                                    </div>
+                                    <button class="text-button" id="bulkResetButton" type="button">Upload another file</button>
+                                </div>
+                                <div class="bulk-table-wrap">
+                                    <table id="bulkPreviewTable">
+                                        <thead id="bulkPreviewHead"></thead>
+                                        <tbody id="bulkPreviewBody"></tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+
+            <section class="panel history-panel" aria-labelledby="historyTitle">
+                <div class="history-header">
+                    <div>
+                        <h2 id="historyTitle">Recent validations</h2>
+                        <p>Stored only in this browser — server logs do not record remark text.</p>
+                    </div>
+                    <button class="text-button" id="clearHistoryButton" type="button">Clear history</button>
+                </div>
+                <div class="history-empty" id="historyEmpty">No validations in this browser yet.</div>
+                <div class="table-wrap hidden" id="historyTableWrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Remark</th>
+                                <th>Classification</th>
+                                <th>Confidence</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody id="historyBody"></tbody>
+                    </table>
+                </div>
+            </section>
+        </main>
+
+        <!-- footer hidden in compact layout -->
+    </div>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="{{ url_for('static', path='/js/app.js') }}" defer></script>
+</body>
+</html>

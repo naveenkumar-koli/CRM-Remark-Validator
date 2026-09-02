@@ -1,0 +1,49 @@
+# ── Python ────────────────────────────────────────────────────────────────────
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# ── Testing / tooling ─────────────────────────────────────────────────────────
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# ── Environment / secrets ─────────────────────────────────────────────────────
+.env
+# keep the example so cloners know what vars to set
+!.env.example
+
+# ── Model files (large binary — never commit) ─────────────────────────────────
+models/*
+!models/.gitkeep
+# Also exclude GGUF models stored anywhere in the project
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+logs/
+*.log
+
+# ── OS / IDE ──────────────────────────────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+
+# ── Excel temp files ──────────────────────────────────────────────────────────
+~$*.xlsx
+~$*.xls
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+MANIFEST_SHA256.txt
+CRM_Remark_Analysis_Report.xlsx
