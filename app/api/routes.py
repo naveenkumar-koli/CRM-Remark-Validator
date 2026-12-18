@@ -1,6 +1,11 @@
+import asyncio
 import base64
 import io
+import json
+import logging
 import time
+from collections.abc import AsyncIterator
+from threading import Event
 from typing import Any
 
 import pandas as pd
@@ -19,8 +24,82 @@ from app.models.schemas import (
     SpellError,
     ValidationResponse,
 )
+from app.services.classifier import ModelUnavailableError
+from app.services.validation_service import ValidationService
 
 router = APIRouter(prefix="/api/v1", tags=["CRM Remark Validation"])
+logger = logging.getLogger(__name__)
+_NDJSON = "application/x-ndjson"
+_STREAM_RESPONSE = {200: {"content": {_NDJSON: {}}}}
+
+
+def _wants_stream(request: Request) -> bool:
+    for item in request.headers.get("accept", "").split(","):
+        media_type, *params = item.lower().split(";")
+        if media_type.strip() == _NDJSON:
+            for param in params:
+                name, _, value = param.partition("=")
+                if name.strip() == "q":
+                    try:
+                        return float(value) > 0
+                    except ValueError:
+                        return False
+            return True
+    return False
+
+
+def _line(event: str, **data: Any) -> str:
+    return json.dumps({"event": event, **data}, ensure_ascii=True, separators=(",", ":")) + "\n"
+
+
+async def _validation_events(
+    service: ValidationService,
+    remarks: list[str],
+    request_id: str,
+    enabled: bool,
+    *,
+    batch: bool,
+) -> AsyncIterator[str]:
+    started = time.perf_counter()
+    try:
+        classifications = []
+        for index, remark in enumerate(remarks):
+            row_id = f"{request_id}-{index + 1}" if batch else request_id
+            result = await service.classify(remark, row_id)
+            classifications.append(result)
+            yield _line("classification", index=index, result=result.model_dump(mode="json"))
+
+        final_results = []
+        for result in classifications:
+            cancelled = Event()
+            task = asyncio.create_task(service.finish(result, enabled, cancelled=cancelled))
+            try:
+                while not task.done():
+                    done, _ = await asyncio.wait({task}, timeout=15)
+                    if not done:
+                        yield _line("heartbeat")
+                final_results.append(await task)
+            finally:
+                cancelled.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        for index, result in enumerate(final_results):
+            yield _line("result", index=index, result=result.model_dump(mode="json"))
+        yield _line("complete", count=len(classifications), processing_ms=round((time.perf_counter() - started) * 1000, 2))
+    except ModelUnavailableError:
+        yield _line("error", status=503, error="MODEL_UNAVAILABLE", message="The classification model is unavailable.")
+    except Exception:
+        logger.exception("Streaming validation failed request_id=%s", request_id)
+        yield _line("error", status=500, message="An unexpected validation error occurred.")
+
+
+def _stream_response(request: Request, remarks: list[str], enabled: bool, *, batch: bool) -> StreamingResponse:
+    return StreamingResponse(
+        _validation_events(request.app.state.validation_service, remarks, request.state.request_id, enabled, batch=batch),
+        media_type=_NDJSON,
+        headers={"X-Accel-Buffering": "no", "Vary": "Accept"},
+    )
 
 _COMMON_REMARK_NAMES = (
     "remark",
@@ -105,8 +184,10 @@ async def model_status(request: Request) -> dict[str, object]:
     return classifier.status()
 
 
-@router.post("/validate", response_model=ValidationResponse)
-async def validate_remark(payload: RemarkRequest, request: Request) -> ValidationResponse:
+@router.post("/validate", response_model=ValidationResponse, responses=_STREAM_RESPONSE)
+async def validate_remark(payload: RemarkRequest, request: Request) -> ValidationResponse | StreamingResponse:
+    if _wants_stream(request):
+        return _stream_response(request, [payload.remark], payload.generate_suggestions, batch=False)
     service = request.app.state.validation_service
     return await service.validate(
         remark=payload.remark,
@@ -115,8 +196,10 @@ async def validate_remark(payload: RemarkRequest, request: Request) -> Validatio
     )
 
 
-@router.post("/validate/batch", response_model=BatchValidationResponse)
-async def validate_batch(payload: BatchRemarkRequest, request: Request) -> BatchValidationResponse:
+@router.post("/validate/batch", response_model=BatchValidationResponse, responses=_STREAM_RESPONSE)
+async def validate_batch(payload: BatchRemarkRequest, request: Request) -> BatchValidationResponse | StreamingResponse:
+    if _wants_stream(request):
+        return _stream_response(request, payload.remarks, payload.generate_suggestions, batch=True)
     service = request.app.state.validation_service
     started = time.perf_counter()
     results: list[ValidationResponse] = []
@@ -166,7 +249,7 @@ async def inspect_file(file: UploadFile = File(...)) -> dict[str, Any]:
 async def validate_file(
     file: UploadFile = File(...),
     column_name: str | None = Form(None),
-    generate_suggestions: bool = Form(False),
+    generate_suggestions: bool = Form(True),
     output_format: str = Form("xlsx"),
     request: Request = None,
 ) -> dict[str, Any]:
@@ -198,7 +281,7 @@ async def validate_file(
 
     remarks = [str(val) if pd.notna(val) else "" for val in df[target_column].tolist()]
     service = request.app.state.validation_service
-    batch_results = await service.validate_bulk(remarks, generate_suggestions=True)
+    batch_results = await service.validate_bulk(remarks, generate_suggestions=generate_suggestions)
 
     # User specified exact labels: Valid, Invalid, Needs Improvement
     df["Validation Result"] = [r["display_label"] for r in batch_results]
@@ -209,6 +292,9 @@ async def validate_file(
     df["Suggestion 2"] = [
         r["suggestions"][1] if len(r.get("suggestions", [])) > 1 else "" for r in batch_results
     ]
+    df["Suggestion Source"] = [r.get("suggestion_source", "disabled") for r in batch_results]
+    if generate_suggestions:
+        df["Suggestion Notice"] = [r.get("suggestion_notice", "") for r in batch_results]
 
     valid_count = int((df["Validation Result"] == "Valid").sum())
     needs_count = int((df["Validation Result"] == "Needs Improvement").sum())
@@ -282,9 +368,9 @@ async def assist_hint(payload: AssistRequest, request: Request) -> dict:
     return {"context_hints": hints}
 
 
-@router.post("/assist/complete", summary="Line completion suggestions only")
+@router.post("/assist/complete", summary="Copy edits for the active remark")
 async def assist_complete(payload: AssistRequest, request: Request) -> dict:
-    """Returns top-2 nearest CRM phrase completions using sentence-transformers."""
+    """Return up to two edits grounded in the active remark."""
     service = request.app.state.typing_assist_service
     completions = service.get_completions(payload.text)
     return {"completions": completions}

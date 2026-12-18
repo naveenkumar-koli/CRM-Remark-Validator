@@ -14,12 +14,15 @@ class ValidityLabel(str, Enum):
 
 class ClassifierSource(str, Enum):
     RULE_ENGINE = "rule_engine"
+    ALL_MINILM_L6_V2 = "all_minilm_l6_v2"
     ZERO_SHOT_DEBERTA = "zero_shot_deberta"
 
 
 class SuggestionSource(str, Enum):
+    LOCAL_LLM = "local_llm"
     GPT_4O = "gpt_4o"
     FALLBACK = "fallback"
+    CLARIFICATION = "clarification"
     DISABLED = "disabled"
 
 
@@ -78,6 +81,7 @@ class ValidationResponse(BaseModel):
     rule_engine: RuleResult
     suggestions: list[str] = Field(default_factory=list, max_length=2)
     suggestion_source: SuggestionSource
+    suggestion_notice: str = ""
     processing_ms: float = Field(ge=0.0)
     timestamp_utc: datetime
 

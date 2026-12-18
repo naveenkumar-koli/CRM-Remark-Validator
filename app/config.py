@@ -1,27 +1,36 @@
-from __future__ import annotations
-
+import sys
 from functools import lru_cache
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def get_app_dir() -> Path:
+    """Returns the base directory of the application:
+    - If running as a frozen PyInstaller EXE, the folder containing the .exe.
+    - If running from source, the project root directory.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
 class Settings(BaseSettings):
     """Application configuration loaded from environment variables or .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(get_app_dir() / ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
     )
 
     app_name: str = "CRM Remark Quality Validator"
-    app_version: str = "1.0.0-poc"
-    environment: str = "development"
+    app_version: str = "1.0.0"
+    environment: str = "production"
     debug: bool = False
     host: str = "127.0.0.1"
-    port: int = 8000
+    port: int = 8027
     log_level: str = "INFO"
     log_remark_text: bool = False
 
@@ -38,7 +47,7 @@ class Settings(BaseSettings):
 
     # Local GGUF LLM for suggestions (llama-cpp-python, fully offline)
     local_llm_enabled: bool = True
-    local_llm_path: Path = Path(r"C:\Users\Admin\PycharmProjects\AI_Resume_Matcher\models\qwen2.5-3b-instruct-q4_k_m.gguf")
+    local_llm_path: Path = Path("../Qwen/Qwen3.5-9B-UD-Q4_K_XL.gguf")
     local_llm_threads: int = 4
 
     enable_gpt_suggestions: bool = True
@@ -48,7 +57,7 @@ class Settings(BaseSettings):
     openai_max_retries: int = 2
 
     max_remark_chars: int = 2000
-    cors_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
+    cors_origins: str = "http://127.0.0.1:8027,http://localhost:8027,http://127.0.0.1:8000,http://localhost:8000"
 
     @property
     def cors_origin_list(self) -> list[str]:

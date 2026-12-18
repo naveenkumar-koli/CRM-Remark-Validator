@@ -1,0 +1,107 @@
+# CRM Remark Validator — Current Stack & Humanet API Integration Plan
+
+## 1. Current Models & Libraries
+
+| Layer | What is it? | Library / Package |
+|---|---|---|
+| **Classifier (Tier 3 — primary)** | `sentence-transformers/all-MiniLM-L6-v2` — compares remark embeddings against curated "anchor" CRM examples | `sentence-transformers >= 3.0` |
+| **Zero-shot classifier (Tier 3 — fallback)** | `MoritzLaurer/deberta-v3-xsmall-zeroshot-v1.1-all-33` — NLI-based zero-shot pipeline | `transformers >= 4.55`, `torch >= 2.7` |
+| **Suggestion generator — Priority 1 (offline)** | `qwen2.5-3b-instruct-q4_k_m.gguf` — local GGUF quantized LLM | `llama-cpp-python >= 0.3` |
+| **Suggestion generator — Priority 2 (cloud)** | **GPT-4o** via OpenAI API | `openai >= 1.76` |
+| **Web framework** | FastAPI + Uvicorn + Jinja2 (HTML UI) | `fastapi`, `uvicorn[standard]`, `jinja2` |
+| **Config / validation** | Pydantic v2 + pydantic-settings | `pydantic >= 2.11`, `pydantic-settings >= 2.10` |
+| **Spell check** | pyspellchecker | `pyspellchecker >= 0.8.1` |
+| **Batch / bulk file** | pandas + openpyxl | `pandas`, `openpyxl` |
+
+---
+
+## 2. How the Pipeline Works (What Each Model Receives & Returns)
+
+### Step A — Rule Engine + Heuristics (no model, deterministic)
+- **Input:** normalized remark string
+- **Output:** `matched: bool`, `rule_code`, `reason` → classified `INVALID` at confidence 1.0
+
+### Step B — Sentence-Transformer Semantic Scorer (`all-MiniLM-L6-v2`)
+- **Input:** normalized remark text
+- **Process:** embeds the remark → cosine-similarity against curated VALID / NEEDS_IMPROVEMENT / INVALID anchor sentences → picks nearest cluster
+- **Output:** `(ValidityLabel, confidence float, ScoreBreakdown)`
+
+### Step C — Suggestion Generator (GPT-4o or Qwen GGUF)
+- **Input sent to model:**
+  ```
+  Classification: INVALID | NEEDS_IMPROVEMENT | VALID
+  Classifier reason: <human-readable reason string>
+  Original CRM remark: <the salesperson's remark>
+  ```
+- **Structured output (GPT-4o):** `SuggestionPayload` Pydantic model → exactly 2 improved remark strings
+- **Output (Qwen GGUF):** raw text parsed for `1. ... 2. ...` numbered lines
+- **Fallback (no model):** static templates with `[placeholder]` markers
+
+---
+
+## 3. What the Humanet API Would Receive (Proposed)
+
+Humanet is a **sales CRM**. Their users type short remarks after every customer interaction. The validator sits between the user's input and the CRM save action.
+
+### What Humanet sends to our API
+
+```json
+POST /api/v1/validate
+{
+  "remark": "customer happy with demo, asking price details",
+  "salesperson_id": "EMP-1042",           // optional — for logging
+  "customer_id": "CUST-9981",             // optional — for context
+  "generate_suggestions": true
+}
+```
+
+### What our API returns to Humanet
+
+```json
+{
+  "request_id": "uuid",
+  "classification": "INVALID",           // VALID | NEEDS_IMPROVEMENT | INVALID
+  "confidence": 0.95,
+  "reason_code": "TOO_VAGUE",
+  "reason": "The remark is too short...",
+  "classified_by": "rule_engine",
+  "suggestions": [
+    "Customer confirmed interest in the demo and requested pricing details; proposal to be sent by [date].",
+    "Spoke with the contact to understand their requirements better and schedule a demo session."
+  ],
+  "suggestion_source": "gpt_4o",
+  "processing_ms": 1738.0,
+  "missing_fields": ["date", "next_action"]    // ← NEW — to be added
+}
+```
+
+---
+
+## 4. Features to Add for Humanet
+
+| Feature | How it works |
+|---|---|
+| **Completeness score** | Check presence of: date/timeframe, next action, customer response/outcome → return % complete + which are present |
+| **"Missing: Add a date" nudge** | If no date/timeframe found in remark → flag `missing_date: true` + surface nudge in UI |
+| **Suggested CRM sentences** | Already works via GPT-4o / Qwen — just need to pass Humanet-specific context (salesperson ID, module, stage) |
+| **Humanet-context system prompt** | Replace generic system prompt with Humanet-aware one: "You are a CRM assistant for Humanet sales team..." |
+
+---
+
+## 5. Open Questions Before Configuration
+
+> [!IMPORTANT]
+> **Does Humanet have a specific CRM stage/module?**  
+> e.g., Lead → Prospect → Demo → Negotiation → Closed. If yes, we can use stage in the prompt for better suggestions.
+
+> [!IMPORTANT]
+> **Will the API call come from Humanet's backend or frontend (browser)?**  
+> This affects CORS config and authentication strategy.
+
+> [!IMPORTANT]
+> **Should we keep GPT-4o or switch to a Humanet-approved model?**  
+> GPT-4o is currently Priority 2. If Humanet has a cloud policy, we may need to default to the local Qwen model.
+
+> [!NOTE]
+> **Date detection** — we'll add a regex + keyword scan for date/time patterns (`next week`, `by Friday`, `2026-09-10`, etc.) inside the validation pipeline and return `missing_date: true` if none found.
+

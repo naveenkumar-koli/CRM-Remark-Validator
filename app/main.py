@@ -38,15 +38,8 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.rule_engine = RuleEngine()
     app.state.heuristic_filter = HeuristicFilter()
-    # ── DeBERTa zero-shot classifier — DISABLED (not used in pipeline) ──────
-    # To re-enable: uncomment the line below and restore the ZeroShotRemarkClassifier import above
-    # app.state.classifier = ZeroShotRemarkClassifier(settings)
-    class _DisabledClassifier:
-        """Stub so health endpoint works without loading DeBERTa."""
-        def status(self):
-            return {"ready": False, "source": None, "message": "DeBERTa zero-shot classifier is disabled (not used in pipeline)."}
-    app.state.classifier = _DisabledClassifier()
     app.state.semantic_scorer = SentenceTransformerScorer(settings)
+    app.state.classifier = app.state.semantic_scorer  # primary classifier is all-MiniLM-L6-v2
     app.state.local_llm = LocalLLMService(settings)
     app.state.suggestion_service = SuggestionService(
         settings=settings,

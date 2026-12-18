@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="description" content="CRM remark quality validation POC using rules, zero-shot DeBERTa, and GPT-4o suggestions.">
+    <meta name="description" content="CRM remark quality validation using rules, all-MiniLM-L6-v2 semantic scoring, and local suggestions.">
     <title>{{ app_name }}</title>
     <link rel="stylesheet" href="{{ url_for('static', path='/css/style.css') }}">
 </head>
@@ -18,8 +18,8 @@
             </div>
             <div class="topbar-actions">
                 <div class="service-status" aria-label="Service status">
-                    <span class="status-chip checking" id="modelStatusChip"><span class="status-dot"></span>Model: checking</span>
-                    <span class="status-chip checking" id="gptStatusChip"><span class="status-dot"></span>GPT: checking</span>
+                    <span class="status-chip checking" id="modelStatusChip"><span class="status-dot"></span>all-MiniLM: checking</span>
+                    <span class="status-chip checking" id="gptStatusChip"><span class="status-dot"></span>Suggestions: checking</span>
                 </div>
                 <button class="icon-button" id="themeToggle" type="button" aria-label="Toggle theme" title="Toggle theme">
                     <span id="themeIcon" aria-hidden="true">◐</span>
@@ -31,7 +31,6 @@
             <section class="page-heading">
                 <div>
                     <h1>Improve CRM remarks before they reach analytics.</h1>
-                    <p>High-confidence rules remove obvious invalid input. A zero-shot DeBERTa classifier evaluates semantic quality, then GPT-4o proposes two safer, professional alternatives.</p>
                 </div>
                 <div class="version-pill" style="align-self:flex-start">v{{ app_version }}</div>
             </section>
@@ -56,22 +55,7 @@
                         </div>
                         <!-- Assist: context hint badges -->
                         <div id="assistHints" aria-live="polite" aria-label="Remark quality hints"></div>
-                        <!-- Assist: completion suggestions -->
-                        <div id="assistCompletions" aria-live="polite">
-                            <div class="assist-completion-header">Suggested completions</div>
-                            <div class="assist-completion-list" id="assistCompletionList"></div>
-                        </div>
                         <div class="field-help"><span>Ctrl + Enter</span> to validate</div>
-                    </div>
-
-                    <div class="sample-block">
-                        <div class="section-label">Quick examples</div>
-                        <div class="sample-list">
-                            <button class="sample-button" type="button" data-remark="Customer confirmed the ERP requirement and requested a product demo next Tuesday.">Detailed remark</button>
-                            <button class="sample-button" type="button" data-remark="Customer interested.">Needs detail</button>
-                            <button class="sample-button" type="button" data-remark="Need to follow up">Placeholder</button>
-                            <button class="sample-button" type="button" data-remark="----">Invalid symbols</button>
-                        </div>
                     </div>
 
                     <div class="form-actions">
@@ -80,14 +64,6 @@
                             <span class="button-label">Validate remark</span>
                             <span class="spinner" aria-hidden="true"></span>
                         </button>
-                    </div>
-
-                    <div class="scope-note">
-                        <div class="scope-icon" aria-hidden="true">i</div>
-                        <div>
-                            <strong>Current POC scope</strong>
-                            <p>Stage is intentionally not considered yet. The classifier judges whether the remark itself is meaningful and usable as a sales CRM note.</p>
-                        </div>
                     </div>
                 </section>
 
@@ -156,7 +132,7 @@
                             <div class="score-section" id="scoreSection">
                                 <div class="section-title-row">
                                     <h3>Class score breakdown</h3>
-                                    <span class="muted">Zero-shot semantic layer</span>
+                                    <span class="muted">Semantic layer (all-MiniLM-L6-v2)</span>
                                 </div>
                                 <div class="score-list">
                                     <div class="score-row">
@@ -185,7 +161,7 @@
                             <div class="suggestion-section">
                                 <div class="section-title-row">
                                     <div>
-                                        <h3>Suggested CRM sentences</h3>
+                                        <h3 id="suggestionHeading">Suggested rewrites</h3>
                                         <span class="muted" id="suggestionSource">—</span>
                                     </div>
                                 </div>
@@ -243,7 +219,7 @@
                         <div class="bulk-loading-state hidden" id="bulkLoadingState">
                             <div class="loading-spinner-large"></div>
                             <h3>Processing file remarks...</h3>
-                            <p id="bulkProgressText">Evaluating remarks through Rule Engine and DeBERTa batch inference.</p>
+                            <p id="bulkProgressText">Evaluating remarks through Rule Engine and all-MiniLM-L6-v2 batch inference.</p>
                         </div>
 
                         <!-- Processed Results & Download State -->

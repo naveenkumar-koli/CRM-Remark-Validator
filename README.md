@@ -6,14 +6,14 @@
 
 ## What It Does
 
-When a salesperson types a CRM remark like `"customer happy with demo"`, this validator:
+When a salesperson types a CRM remark, the validator:
 
 1. **Classifies** it → `VALID` / `NEEDS_IMPROVEMENT` / `INVALID`
 2. **Explains why** → human-readable reason
-3. **Suggests 2 improved CRM sentences** → ready to use
-4. **Detects missing fields** → date, next action, outcome
+3. **Offers two suggestions** that preserve the remark’s facts, uncertainty, and speaker
+4. **Uses wording notes** if the input has no readable text to edit
 
-All in **< 3 seconds**, fully **offline** (no internet needed after setup).
+The local configuration runs offline after setup.
 
 ---
 
@@ -33,8 +33,7 @@ Salesperson types remark
   (Sentence Transformer)    → VALID / NEEDS_IMPROVEMENT / INVALID
         │
         ▼
-  Qwen 2.5-3B GGUF    ← generates 2 improved professional CRM sentences
-  (Local LLM, offline)
+  Remark editor      ← copy edits, verified model rewrites, or wording notes
         │
         ▼
   FastAPI Response     ← JSON with classification + reason + suggestions
@@ -47,7 +46,7 @@ Salesperson types remark
 | Model | Purpose | Size | Offline? |
 |---|---|---|---|
 | `sentence-transformers/all-MiniLM-L6-v2` | Semantic classification | ~90 MB | ✅ Yes |
-| `Qwen2.5-3B-Instruct` (GGUF Q4) | Suggestion generation | ~2 GB | ✅ Yes |
+| `Qwen3.5-9B-UD-Q4_K_XL.gguf` | Suggestion generation | ~6 GB | ✅ Yes |
 
 > **GPT-4o** is supported as an optional suggestion source. Leave `OPENAI_API_KEY` blank to use the local Qwen model only (recommended).
 
@@ -61,8 +60,8 @@ Salesperson types remark
 | `POST` | `/api/v1/validate` | Single remark validation + suggestions |
 | `POST` | `/api/v1/validate/batch` | Batch validation (up to 50 remarks) |
 | `POST` | `/api/v1/validate/file` | Bulk Excel/CSV file validation |
-| `POST` | `/api/v1/assist/hint` | Real-time missing-field nudges (while typing) |
-| `POST` | `/api/v1/assist/complete` | Sentence completions while typing |
+| `POST` | `/api/v1/assist/hint` | Clarification prompts while typing |
+| `POST` | `/api/v1/assist/complete` | Source-based copy edits while typing |
 | `POST` | `/api/v1/assist/spell` | Spell check only |
 | `POST` | `/api/v1/assist` | Combined: spell + hints + completions |
 | `GET` | `/docs` | Swagger UI |
@@ -76,7 +75,7 @@ POST /api/v1/validate
 Content-Type: application/json
 
 {
-  "remark": "customer happy with demo, asking price details",
+  "remark": "cust reqested demo for finance team nxt week",
   "generate_suggestions": true
 }
 ```
@@ -84,16 +83,11 @@ Content-Type: application/json
 **Response:**
 ```json
 {
-  "classification": "INVALID",
-  "confidence": 0.95,
-  "reason_code": "TOO_VAGUE",
-  "reason": "The remark is too short to capture a meaningful customer interaction or outcome.",
   "suggestions": [
-    "Customer confirmed interest in the demo and requested pricing details; proposal to be sent by [follow-up date].",
-    "Spoke with the contact to understand their requirements better and schedule a demo session."
+    "The customer requested a demonstration for the finance team next week.",
+    "Customer asked for a demo for the finance team next week."
   ],
-  "suggestion_source": "fallback",
-  "processing_ms": 1738.0
+  "suggestion_source": "fallback"
 }
 ```
 
@@ -161,25 +155,13 @@ Open `.env` and set the **GGUF model path** (see Step 4).
 
 This downloads `sentence-transformers/all-MiniLM-L6-v2` into `models/all-MiniLM-L6-v2/`.
 
-#### Model 2 — Qwen 2.5-3B GGUF (suggestions, ~2 GB)
+#### Model 2 — Shared Qwen 3.5 9B GGUF
 
-Download manually from Hugging Face:
-
-👉 **[Download qwen2.5-3b-instruct-q4_k_m.gguf](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf)**
-
-Save it to the `models/` folder inside the project:
-
-```
-crm_remark_validator/
-└── models/
-    ├── all-MiniLM-L6-v2/        ← auto-downloaded
-    └── qwen2.5-3b-instruct-q4_k_m.gguf   ← manually downloaded
-```
-
-Then update `.env`:
+Set `LOCAL_LLM_PATH` in `.env` to the existing shared file. This relative path works when the `Qwen` folder is next to the project. Use an absolute path if you run the packaged executable. [Qwen 3.5 9B GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/blob/main/Qwen3.5-9B-UD-Q4_K_XL.gguf)
 
 ```env
-LOCAL_LLM_PATH=models/qwen2.5-3b-instruct-q4_k_m.gguf
+LOCAL_LLM_ENABLED=true
+LOCAL_LLM_PATH=../Qwen/Qwen3.5-9B-UD-Q4_K_XL.gguf
 ```
 
 ---
@@ -211,7 +193,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 cp .env.example .env
 python scripts/download_model.py
-# Download GGUF model manually and place in models/
+# Set LOCAL_LLM_PATH in .env to the shared Qwen GGUF
 uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
@@ -234,7 +216,7 @@ crm_remark_validator/
 │   │   ├── heuristic_filter.py     ← Tier 2: structural heuristics
 │   │   ├── semantic_scorer.py      ← Tier 3: MiniLM cosine classifier
 │   │   ├── suggestion_service.py   ← Qwen GGUF / GPT-4o / fallback
-│   │   ├── local_llm_service.py    ← Qwen 2.5-3B GGUF wrapper
+│   │   ├── local_llm_service.py    ← Local GGUF model wrapper
 │   │   ├── typing_assist_service.py← spell + hints + completions
 │   │   ├── preprocessing.py        ← text normalization
 │   │   └── classifier.py           ← DeBERTa (disabled, kept for future)
@@ -274,7 +256,7 @@ All settings are in `.env`. Key options:
 | `HOST` | `127.0.0.1` | Server host |
 | `PORT` | `8000` | Server port |
 | `LOCAL_LLM_ENABLED` | `true` | Use Qwen GGUF for suggestions |
-| `LOCAL_LLM_PATH` | `models/qwen2.5...gguf` | Path to GGUF model file |
+| `LOCAL_LLM_PATH` | `../Qwen/Qwen3.5-9B-UD-Q4_K_XL.gguf` | Shared GGUF file path |
 | `ENABLE_GPT_SUGGESTIONS` | `true` | Master switch for suggestion service |
 | `OPENAI_API_KEY` | _(blank)_ | Optional — leave blank for offline mode |
 | `MAX_REMARK_CHARS` | `2000` | Max input length |
@@ -283,13 +265,11 @@ All settings are in `.env`. Key options:
 
 ---
 
-## Suggestion Priority Chain
+## Remark suggestions
 
-```
-Priority 1 → Qwen 2.5-3B GGUF (local, offline, free)
-Priority 2 → GPT-4o via OpenAI API (if OPENAI_API_KEY is set)
-Priority 3 → Static template fallback (always works, no model needed)
-```
+When enabled, the validator selects up to two rewrites from verified GGUF drafts and local copy edits. It prefers a grammatical correction and a distinct way to phrase the remark. It checks amounts, references, uncertainty, conditions, and the writer's point of view against the original. It retries when the drafts lack sufficient variety and displays wording notes when no distinct rewrite can be verified.
+
+Rewrites are shown after validation finishes. Within one remark, readable English entries are combined into one paragraph per option, with recognized row labels and list markers removed. The validator shows a notice when it skips non-English or unreadable entries. A remark with no usable English returns the notice and zero suggestions. Structured notes can use source-based rewrites, and the configured local model drafts open-ended rewrites. Use `LOCAL_LLM_THREADS` to tune CPU inference. OpenAI is available only when local mode is explicitly disabled and an API key is configured.
 
 ---
 
@@ -343,7 +323,7 @@ python scripts/smoke_test.py
 ## Production Notes
 
 - Run with `--workers 1` — each worker loads the full model into RAM
-- The Qwen GGUF model loads lazily on first suggestion request (~5–8s first time)
+- The Qwen GGUF model loads on the first suggestion request that needs it
 - The MiniLM classifier loads lazily on first semantic validation
 - `LOG_REMARK_TEXT=false` — customer text is never written to logs
 - Set `CORS_ORIGINS` to your frontend domain in production
@@ -356,7 +336,7 @@ python scripts/smoke_test.py
 |---|---|
 | Web framework | FastAPI + Uvicorn |
 | Semantic classifier | sentence-transformers |
-| Local LLM | llama-cpp-python (Qwen 2.5-3B GGUF) |
+| Local LLM | llama-cpp-python (Qwen 3.5 9B GGUF) |
 | Optional LLM | OpenAI GPT-4o |
 | Config | pydantic-settings |
 | Spell check | pyspellchecker |

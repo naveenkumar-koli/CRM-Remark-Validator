@@ -17,6 +17,7 @@
     const maxChars = Number(document.body.dataset.maxChars || 2000);
 
     let lastResult = null;
+    let activeValidation = null;
 
     function setTheme(theme) {
         if (theme === "dark") {
@@ -51,7 +52,7 @@
         emptyState.classList.toggle("hidden", name !== "empty");
         errorState.classList.toggle("hidden", name !== "error");
         resultContent.classList.toggle("hidden", name !== "result");
-        copyResultButton.classList.toggle("hidden", name !== "result");
+        copyResultButton.classList.toggle("hidden", name !== "result" || !lastResult);
     }
 
     function showToast(message) {
@@ -93,15 +94,15 @@
             const response = await fetch("/api/v1/health", { headers: { "Accept": "application/json" } });
             if (!response.ok) throw new Error("Health endpoint failed");
             const data = await response.json();
-            setStatusChip($("modelStatusChip"), data.model_ready, data.model_ready ? "Model: ready" : "Model: missing");
-            setStatusChip($("gptStatusChip"), data.gpt_configured, data.gpt_configured ? "GPT: ready" : "GPT: fallback");
+            setStatusChip($("modelStatusChip"), data.model_ready, data.model_ready ? "all-MiniLM: ready" : "all-MiniLM: missing");
+            setStatusChip($("gptStatusChip"), data.gpt_configured, data.gpt_configured ? "Suggestions: ready" : "Suggestions: fallback");
             $("modelStatusChip").title = data.model_message || "";
             $("gptStatusChip").title = data.gpt_configured
-                ? "GPT suggestions are configured."
-                : "OPENAI_API_KEY is not configured; safe local fallback suggestions will be used.";
+                ? "Suggestion generation is configured."
+                : "Safe local fallback suggestions will be used.";
         } catch (error) {
-            setStatusChip($("modelStatusChip"), false, "API: unavailable");
-            setStatusChip($("gptStatusChip"), false, "GPT: unknown");
+            setStatusChip($("modelStatusChip"), false, "all-MiniLM: unavailable");
+            setStatusChip($("gptStatusChip"), false, "Suggestions: unknown");
         }
     }
 
@@ -118,9 +119,13 @@
     function prettySource(source) {
         const names = {
             rule_engine: "Rule engine",
-            zero_shot_deberta: "Zero-shot DeBERTa",
-            gpt_4o: "GPT-4o",
-            fallback: "Local fallback",
+            all_minilm_l6_v2: "all-MiniLM-L6-v2",
+            sentence_transformer: "all-MiniLM-L6-v2",
+            zero_shot_deberta: "all-MiniLM-L6-v2",
+            local_llm: "Local model",
+            gpt_4o: "OpenAI model",
+            fallback: "Copy edits",
+            clarification: "Wording notes",
             disabled: "Disabled"
         };
         return names[source] || source || "—";
@@ -137,14 +142,17 @@
         $(`score${prefix}Bar`).style.width = `${pct}%`;
     }
 
-    function renderSuggestions(suggestions) {
+    function renderSuggestions(suggestions, source, originalRemark, pending = false, notice = "") {
         const grid = $("suggestionsGrid");
+        $("suggestionHeading").textContent = source === "clarification" ? "Wording notice" : "Suggested rewrites";
         grid.textContent = "";
 
         if (!suggestions || suggestions.length === 0) {
             const p = document.createElement("p");
             p.className = "muted";
-            p.textContent = "Suggestions were disabled for this request.";
+            p.textContent = pending ? "Checking rewrites…" : source === "disabled"
+                ? "Suggestions were disabled for this request."
+                : (notice || "No distinct rewrite was found for this remark.");
             grid.appendChild(p);
             return;
         }
@@ -168,8 +176,12 @@
             useButton.type = "button";
             useButton.textContent = "Use";
             useButton.addEventListener("click", () => {
+                if (remarkInput.value.trim() !== originalRemark.trim()) {
+                    showToast("Validate the current remark to apply its suggestions");
+                    return;
+                }
                 remarkInput.value = suggestion;
-                updateCharCount();
+                remarkInput.dispatchEvent(new Event("input"));
                 remarkInput.focus();
                 showToast("Suggestion moved to input");
             });
@@ -181,7 +193,8 @@
             copyButton.addEventListener("click", () => copyText(suggestion));
 
             actions.append(useButton, copyButton);
-            top.append(number, actions);
+            top.append(number);
+            if (source !== "clarification") top.appendChild(actions);
 
             const text = document.createElement("p");
             text.className = "suggestion-text";
@@ -192,8 +205,8 @@
         });
     }
 
-    function renderResult(data) {
-        lastResult = data;
+    function renderResult(data, pending = false) {
+        lastResult = pending ? null : data;
         showView("result");
         $("resultSubtitle").textContent = `Request ${data.request_id}`;
 
@@ -223,9 +236,11 @@
             ? `${data.rule_engine.rule_code}: ${data.rule_engine.reason}`
             : "No blocking deterministic rule matched; the remark was sent to the semantic classifier.";
 
-        $("suggestionSource").textContent = `Source: ${prettySource(data.suggestion_source)}`;
-        renderSuggestions(data.suggestions);
-        addHistory(data);
+        const notice = pending ? "" : (data.suggestion_notice || "");
+        $("suggestionSource").textContent = pending || data.suggestion_source === "clarification" ? ""
+            : [`Source: ${prettySource(data.suggestion_source)}`, notice].filter(Boolean).join(" · ");
+        renderSuggestions(pending ? [] : data.suggestions, data.suggestion_source, data.remark, pending, notice);
+        if (!pending) addHistory(data);
     }
 
     function renderError(status, payload) {
@@ -242,6 +257,59 @@
         }
     }
 
+    async function readValidationStream(response, validation) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let complete = false;
+
+        function handleLine(line) {
+            if (!line.trim() || activeValidation !== validation || remarkInput.value.trim() !== validation.remark) return;
+            const event = JSON.parse(line);
+            if (event.event === "classification" || event.event === "result") {
+                if (event.result?.remark === validation.remark) {
+                    renderResult(event.result, event.event === "classification");
+                }
+            } else if (event.event === "error") {
+                renderError(event.status, event);
+                complete = true;
+            } else if (event.event === "complete") {
+                if (!lastResult) throw new Error("Validation result missing");
+                complete = true;
+            }
+        }
+
+        try {
+            for (;;) {
+                const { value, done } = await reader.read();
+                buffer += decoder.decode(value, { stream: !done });
+                const lines = buffer.split("\n");
+                buffer = lines.pop();
+                lines.forEach(handleLine);
+                if (done) break;
+            }
+            handleLine(buffer);
+            if (!complete && activeValidation === validation) throw new Error("Validation stream ended early");
+        } finally {
+            reader.releaseLock();
+        }
+    }
+
+    function cancelValidation() {
+        if (!activeValidation) return;
+        activeValidation.controller.abort();
+        activeValidation = null;
+        setLoading(false);
+    }
+
+    function clearResult(message) {
+        lastResult = null;
+        $("suggestionSource").textContent = "";
+        $("suggestionsGrid").textContent = "";
+        showView("empty");
+        $("resultSubtitle").textContent = message;
+    }
+
     async function validateRemark() {
         const remark = remarkInput.value.trim();
         if (!remark) {
@@ -250,23 +318,36 @@
             return;
         }
 
+        if (activeValidation?.remark === remark) return;
+        cancelValidation();
+        const validation = { remark, controller: new AbortController() };
+        activeValidation = validation;
+        clearResult("Validating remark…");
         setLoading(true);
         try {
             const response = await fetch("/api/v1/validate", {
                 method: "POST",
-                headers: { "Content-Type": "application/json", "Accept": "application/json" },
-                body: JSON.stringify({ remark, generate_suggestions: true })
+                headers: { "Content-Type": "application/json", "Accept": "application/x-ndjson" },
+                body: JSON.stringify({ remark, generate_suggestions: true }),
+                signal: validation.controller.signal
             });
+            if (response.ok && response.body && response.headers.get("content-type")?.includes("application/x-ndjson")) {
+                await readValidationStream(response, validation);
+                return;
+            }
             const payload = await response.json().catch(() => ({}));
+            if (activeValidation !== validation || remarkInput.value.trim() !== remark) return;
             if (!response.ok) {
                 renderError(response.status, payload);
                 return;
             }
+            if (payload.remark !== remark) throw new Error("Mismatched validation response");
             renderResult(payload);
-        } catch (error) {
-            renderError(0, { message: "Could not connect to the FastAPI service. Check that the server is running." });
+        } catch (_) {
+            if (activeValidation !== validation || lastResult) return;
+            renderError(0, { message: "The validation response did not finish. Validate the current remark again." });
         } finally {
-            setLoading(false);
+            if (activeValidation === validation) cancelValidation();
         }
     }
 
@@ -341,9 +422,9 @@
             rerun.textContent = "Re-run";
             rerun.addEventListener("click", () => {
                 remarkInput.value = item.remark;
-                updateCharCount();
+                remarkInput.dispatchEvent(new Event("input"));
                 remarkInput.scrollIntoView({ behavior: "smooth", block: "center" });
-                window.setTimeout(validateRemark, 250);
+                validateRemark();
             });
             actionCell.appendChild(rerun);
 
@@ -359,6 +440,7 @@
             `Classification: ${prettyLabel(data.classification)}`,
             `Confidence: ${percent(data.confidence)} (POC, uncalibrated)`,
             `Reason: ${data.reason}`,
+            data.suggestion_notice ? `Wording notice: ${data.suggestion_notice}` : "",
             suggestions ? `Suggestions:\n${suggestions}` : ""
         ].filter(Boolean).join("\n");
     }
@@ -609,12 +691,19 @@
     document.querySelectorAll(".sample-button").forEach((button) => {
         button.addEventListener("click", () => {
             remarkInput.value = button.dataset.remark || "";
-            updateCharCount();
+            remarkInput.dispatchEvent(new Event("input"));
             remarkInput.focus();
         });
     });
 
-    remarkInput.addEventListener("input", updateCharCount);
+    remarkInput.addEventListener("input", () => {
+        updateCharCount();
+        const submittedRemark = activeValidation?.remark ?? lastResult?.remark;
+        if (submittedRemark !== undefined && submittedRemark !== remarkInput.value.trim()) {
+            cancelValidation();
+            clearResult("Input changed. Validate the current remark.");
+        }
+    });
     remarkInput.addEventListener("keydown", (event) => {
         if (event.ctrlKey && event.key === "Enter") {
             event.preventDefault();
@@ -623,11 +712,10 @@
     });
     validateButton.addEventListener("click", validateRemark);
     clearButton.addEventListener("click", () => {
+        cancelValidation();
         remarkInput.value = "";
         updateCharCount();
-        lastResult = null;
-        $("resultSubtitle").textContent = "Run a remark to see the quality decision and suggestions.";
-        showView("empty");
+        clearResult("Run a remark to see the quality decision and suggestions.");
         remarkInput.focus();
     });
     copyResultButton.addEventListener("click", () => {
@@ -650,7 +738,7 @@
 })();
 
 /* ═══════════════════════════════════════════════════════════════
-   TYPING ASSIST MODULE — real-time spell, hints, completions
+   TYPING ASSIST MODULE — real-time spelling and hints
    ═══════════════════════════════════════════════════════════════ */
 (() => {
     "use strict";
@@ -659,20 +747,12 @@
     const textarea        = document.getElementById("remarkInput");
     const spellOverlay    = document.getElementById("spellOverlay");
     const hintsContainer  = document.getElementById("assistHints");
-    const completionBox   = document.getElementById("assistCompletions");
-    const completionList  = document.getElementById("assistCompletionList");
 
-    if (!textarea || !spellOverlay || !hintsContainer || !completionBox) return;
+    if (!textarea || !spellOverlay || !hintsContainer) return;
 
     // ── State ─────────────────────────────────────────────────────────────────
-    let spellTimer = null;
-    let hintTimer  = null;
-    let compTimer  = null;
     let lastSpellText = null;
     let lastHintText  = null;
-    let lastCompText  = null;
-    let currentCompletions = [];
-    let selectedCompIdx = -1;
 
     // ── Debounce helper ───────────────────────────────────────────────────────
     function debounce(fn, ms) {
@@ -750,7 +830,7 @@
         }
 
         const data = await postAssist("spell", text);
-        if (data && data.spell_errors !== undefined) {
+        if (text === textarea.value && data && data.spell_errors !== undefined) {
             renderSpellOverlay(text, data.spell_errors);
         }
     }, 500);
@@ -797,166 +877,23 @@
         }
 
         const data = await postAssist("hint", text);
-        if (data && data.context_hints !== undefined) {
+        if (text === textarea.value && data && data.context_hints !== undefined) {
             renderHints(data.context_hints);
         }
     }, 600);
 
-    // ══════════════════════════════════════════════════════════════════════════
-    // LAYER 3 — COMPLETIONS  (clickable suggestion cards)
-    // ══════════════════════════════════════════════════════════════════════════
-
-    function applyCompletion(suggestionText) {
-        textarea.value = suggestionText;
-        textarea.dispatchEvent(new Event("input"));  // trigger char count + assist
-        textarea.focus();
-        // Move cursor to the end
-        textarea.setSelectionRange(suggestionText.length, suggestionText.length);
-        clearCompletions();
-    }
-
-    function clearCompletions() {
-        completionBox.classList.remove("visible");
-        completionList.innerHTML = "";
-        currentCompletions = [];
-        selectedCompIdx = -1;
-    }
-
-    function renderCompletions(completions) {
-        completionList.innerHTML = "";
-        currentCompletions = completions || [];
-        selectedCompIdx = -1;
-
-        if (!currentCompletions.length) {
-            clearCompletions();
-            return;
-        }
-
-        completionBox.classList.add("visible");
-
-        currentCompletions.forEach((item, idx) => {
-            const row = document.createElement("div");
-            row.className = "assist-completion-item";
-            row.dataset.idx = String(idx);
-            row.setAttribute("tabindex", "0");
-            row.setAttribute("role", "option");
-            row.setAttribute("aria-label", item.text);
-
-            const textEl = document.createElement("span");
-            textEl.className = "assist-completion-text";
-            textEl.textContent = item.text;
-
-            const actions = document.createElement("div");
-            actions.className = "assist-completion-actions";
-
-            const keyHint = document.createElement("span");
-            keyHint.className = "assist-completion-key";
-            keyHint.textContent = idx === 0 ? "Tab" : `Alt+${idx + 1}`;
-
-            const useBtn = document.createElement("button");
-            useBtn.className = "assist-use-btn";
-            useBtn.type = "button";
-            useBtn.textContent = "Use";
-            useBtn.addEventListener("click", (e) => {
-                e.stopPropagation();
-                applyCompletion(item.text);
-            });
-
-            actions.append(keyHint, useBtn);
-            row.append(textEl, actions);
-
-            row.addEventListener("click", () => applyCompletion(item.text));
-            row.addEventListener("keydown", (e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    applyCompletion(item.text);
-                }
-            });
-
-            completionList.appendChild(row);
-        });
-    }
-
-    const runCompletions = debounce(async (text) => {
-        if (text === lastCompText) return;
-        lastCompText = text;
-
-        const words = text.trim().split(/\s+/).filter(Boolean);
-        if (words.length < 3) {
-            clearCompletions();
-            return;
-        }
-
-        const data = await postAssist("complete", text);
-        if (data && data.completions !== undefined) {
-            renderCompletions(data.completions);
-        }
-    }, 900);
-
-    // ══════════════════════════════════════════════════════════════════════════
-    // EVENT WIRING
-    // ══════════════════════════════════════════════════════════════════════════
-
     textarea.addEventListener("input", () => {
-        const text = textarea.value;
-        runSpellCheck(text);
-        runHintCheck(text);
-        runCompletions(text);
+        runSpellCheck(textarea.value);
+        runHintCheck(textarea.value);
     });
 
     textarea.addEventListener("scroll", syncOverlayScroll);
 
-    // Clear assist when input is emptied (e.g. "Clear" button)
-    const observer = new MutationObserver(() => {
-        if (textarea.value === "") {
-            spellOverlay.innerHTML = "";
-            hintsContainer.innerHTML = "";
-            clearCompletions();
-            lastSpellText = null;
-            lastHintText  = null;
-            lastCompText  = null;
-        }
-    });
-    // We can't observe value directly — watch for programmatic clears via the clear button
     document.getElementById("clearButton")?.addEventListener("click", () => {
         spellOverlay.innerHTML = "";
         hintsContainer.innerHTML = "";
-        clearCompletions();
         lastSpellText = null;
-        lastHintText  = null;
-        lastCompText  = null;
-    });
-
-    // Tab to accept first completion; Alt+N for Nth
-    textarea.addEventListener("keydown", (e) => {
-        if (currentCompletions.length === 0) return;
-
-        if (e.key === "Tab") {
-            e.preventDefault();
-            applyCompletion(currentCompletions[0].text);
-            return;
-        }
-
-        if (e.altKey && e.key >= "1" && e.key <= "9") {
-            const idx = parseInt(e.key, 10) - 1;
-            if (idx < currentCompletions.length) {
-                e.preventDefault();
-                applyCompletion(currentCompletions[idx].text);
-            }
-            return;
-        }
-
-        // Escape dismisses completions
-        if (e.key === "Escape") {
-            clearCompletions();
-        }
-    });
-
-    // Dismiss completions on outside click
-    document.addEventListener("click", (e) => {
-        if (!completionBox.contains(e.target) && e.target !== textarea) {
-            clearCompletions();
-        }
+        lastHintText = null;
     });
 
     // Sync overlay font/padding/bg with textarea so underlines align perfectly

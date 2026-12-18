@@ -98,8 +98,6 @@ _INVALID_ANCHORS: list[str] = [
     "voicemail",
     "no it dept",
     "no it department",
-    "need to follow up",
-    "follow up",
     "busy",
     "call dropped",
     "disconnected",
@@ -144,10 +142,10 @@ class SentenceTransformerScorer:
     @property
     def model_path(self) -> Path:
         configured = Path(self.settings.semantic_model_path).expanduser()
-        if configured.is_absolute():
+        if configured.is_absolute() and configured.is_dir():
             return configured.resolve()
-        project_root = Path(__file__).resolve().parents[2]
-        return (project_root / configured).resolve()
+        from app.config import get_app_dir
+        return (get_app_dir() / configured).resolve()
 
     def status(self) -> dict[str, object]:
         if self._model is not None:

@@ -5,6 +5,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timezone
+from threading import Event
 
 from app.config import Settings
 from app.models.schemas import (
@@ -16,6 +17,7 @@ from app.models.schemas import (
 )
 from app.services.heuristic_filter import HeuristicFilter
 from app.services.preprocessing import normalize_remark
+from app.services.remark_editor import prepare_rewrite
 from app.services.rule_engine import RuleEngine
 from app.services.semantic_scorer import SentenceTransformerScorer
 from app.services.suggestion_service import SuggestionService
@@ -44,6 +46,10 @@ class ValidationService:
         generate_suggestions: bool = True,
         request_id: str | None = None,
     ) -> ValidationResponse:
+        result = await self.classify(remark, request_id)
+        return await self.finish(result, generate_suggestions)
+
+    async def classify(self, remark: str, request_id: str | None = None) -> ValidationResponse:
         started = time.perf_counter()
         request_id = request_id or str(uuid.uuid4())
         normalized = normalize_remark(remark)
@@ -76,19 +82,8 @@ class ValidationService:
                 classification, confidence, scores = await asyncio.to_thread(
                     self.semantic_scorer.classify, normalized
                 )
-                classified_by = ClassifierSource.ZERO_SHOT_DEBERTA  # reuse schema field
+                classified_by = ClassifierSource.ALL_MINILM_L6_V2
                 reason_code, reason = self._semantic_reason(classification, normalized)
-
-        suggestions, suggestion_source = await asyncio.to_thread(
-            self.suggestion_service.generate,
-            normalized,
-            classification,
-            reason,
-            generate_suggestions,
-        )
-
-        processing_ms = (time.perf_counter() - started) * 1000.0
-        self._log_result(request_id, classification, classified_by, processing_ms, normalized)
 
         return ValidationResponse(
             request_id=request_id,
@@ -102,11 +97,44 @@ class ValidationService:
             classified_by=classified_by,
             scores=scores,
             rule_engine=rule_result if rule_result.matched else RuleResult(matched=False),
-            suggestions=suggestions,
-            suggestion_source=suggestion_source,
-            processing_ms=round(processing_ms, 2),
+            suggestion_source=SuggestionSource.DISABLED,
+            processing_ms=round((time.perf_counter() - started) * 1000.0, 2),
             timestamp_utc=datetime.now(timezone.utc),
         )
+
+    async def finish(
+        self,
+        result: ValidationResponse,
+        enabled: bool,
+        *,
+        cancelled: Event | None = None,
+    ) -> ValidationResponse:
+        started = time.perf_counter()
+
+        suggestions = await self._rewrite_fields(result.remark, result.classification, result.reason,
+                                                 result.reason_code, enabled, cancelled)
+        final = result.model_copy(update={
+            **suggestions,
+            "processing_ms": round(result.processing_ms + (time.perf_counter() - started) * 1000.0, 2),
+            "timestamp_utc": datetime.now(timezone.utc),
+        })
+        self._log_result(final.request_id, final.classification, final.classified_by, final.processing_ms,
+                         final.normalized_remark)
+        return final
+
+    async def _rewrite_fields(self, remark: str, classification: ValidityLabel, reason: str,
+                              reason_code: str, enabled: bool, cancelled: Event | None = None) -> dict[str, object]:
+        if not enabled or not self.settings.enable_gpt_suggestions:
+            return {"suggestions": [], "suggestion_source": SuggestionSource.DISABLED, "suggestion_notice": ""}
+        prepared = prepare_rewrite(remark, reason_code)
+        suggestions, source = await asyncio.to_thread(
+            self.suggestion_service.generate, remark, classification, reason, enabled,
+            reason_code=reason_code, cancelled=cancelled, prepared=prepared,
+        )
+        notice = prepared.notice
+        if prepared.parts and not suggestions and source == SuggestionSource.CLARIFICATION:
+            notice = f"{notice} A distinct rewrite could not be verified.".strip()
+        return {"suggestions": suggestions, "suggestion_source": source, "suggestion_notice": notice}
 
     async def validate_bulk(
         self,
@@ -186,7 +214,7 @@ class ValidationService:
                     "confidence": round(confidence, 4),
                     "reason_code": code,
                     "reason": reason_text,
-                    "classified_by": ClassifierSource.ZERO_SHOT_DEBERTA.value,
+                    "classified_by": ClassifierSource.ALL_MINILM_L6_V2.value,
                     "suggestions": [],
                 }
 
@@ -195,14 +223,11 @@ class ValidationService:
         # Optional suggestions generation
         if generate_suggestions and final_results:
             for item in final_results:
-                suggs, _ = await asyncio.to_thread(
-                    self.suggestion_service.generate,
-                    item["normalized_remark"],
-                    item["classification"],
-                    item["reason"],
-                    True,
+                fields = await self._rewrite_fields(
+                    item["original_remark"], item["classification"], item["reason"], item["reason_code"], True,
                 )
-                item["suggestions"] = suggs
+                fields["suggestion_source"] = SuggestionSource(fields["suggestion_source"]).value
+                item.update(fields)
 
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.info("Bulk validation completed: count=%d elapsed_ms=%.2f", total, elapsed_ms)
